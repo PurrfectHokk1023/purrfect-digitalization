@@ -39,11 +39,22 @@ select:focus,input:focus{outline:none;border-color:var(--navy)}
 button{font:700 19px/1.1 Fredoka,system-ui,sans-serif;border:0;border-radius:14px;height:64px;color:#fff;cursor:pointer}
 button[disabled]{opacity:.5}
 .in{background:var(--green)} .out{background:var(--navy)} .bo,.bi{background:var(--teal)}
-.msg{margin-top:14px;border-radius:16px;padding:16px;text-align:center}
+.msg{margin-top:14px;border-radius:16px;padding:16px;text-align:center;position:sticky;bottom:calc(12px + env(safe-area-inset-bottom));z-index:5;box-shadow:0 6px 22px rgba(0,0,0,.28)}
 .msg.ok{background:var(--navy);color:#fff}
 .msg.ok b{display:block;font-size:24px;color:var(--yellow)}
 .msg.ok .t{display:block;font-size:44px;font-weight:700;margin-top:4px}
-.msg.err{background:#fde7d9;color:#8a2c00;font-weight:600;font-size:17px}
+.msg.err{background:#fde7d9;color:#8a2c00;font-weight:600;font-size:17px;border:2px solid #c2410c}
+.msg.err b{display:block;font-size:23px;line-height:1.15;color:#a3160a;margin-bottom:6px}
+.msg.err small{display:block;margin-top:8px;font-size:13px;font-weight:400}
+.msg.wait{background:#fff;color:var(--navy);font-weight:600;font-size:18px;border:2px solid var(--navy)}
+.open{margin-top:14px;display:grid;gap:10px}
+.oc{display:flex;align-items:center;gap:10px;background:#e3f1da;border:2px solid var(--green);border-radius:16px;padding:12px 14px;font-size:16px;line-height:1.3}
+.oc p{flex:1}
+.oc b{color:var(--navy)}
+.oc button{flex:none;height:46px;padding:0 14px;font-size:16px;background:var(--navy)}
+.oc.miss{background:#fde7d9;border-color:var(--orange);color:#8a2c00}
+.oc.miss button{background:#fff;color:#8a2c00;border:2px solid #8a2c00}
+button.again{height:50px;background:#fff;color:#8a2c00;border:2px solid #8a2c00;font-size:17px}
 .foot{margin-top:16px;text-align:center;font-size:13px;color:#555}
 button.mine{grid-column:1/-1;height:50px;background:#fff;color:var(--navy);border:2px solid var(--navy)}
 .hist{margin-top:14px;background:var(--card);border-radius:18px;padding:16px}
@@ -88,8 +99,10 @@ button.mine{grid-column:1/-1;height:50px;background:#fff;color:var(--navy);borde
   <h1>STAFF TIME CLOCK</h1>
   <div class="clock" id="clock">--:--</div>
   <div class="date" id="date"></div>
+  <section class="open" id="open" hidden aria-live="polite"></section>
   <form class="card" id="form" autocomplete="off">
     <label>Your name<select id="name" required><option value="">Loading…</option></select></label>
+    <button type="button" class="again" id="retry" hidden>No connection. Tap to try again</button>
     <label>PIN<input id="pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="••••" required></label>
     <label>Branch<select id="branch"></select></label>
     <div class="btns">
@@ -100,7 +113,7 @@ button.mine{grid-column:1/-1;height:50px;background:#fff;color:var(--navy);borde
       <button type="button" class="mine" data-a="View">My hours</button>
     </div>
   </form>
-  <div class="msg" id="msg" hidden></div>
+  <div class="msg" id="msg" hidden aria-live="assertive"></div>
   <section class="ot" id="ot" hidden aria-live="polite"></section>
   <section class="hist" id="hist" hidden aria-live="polite"></section>
   <p class="foot">The time saved is the system time (Manila), not your phone's. Your PIN is personal: never share it.</p>
@@ -118,25 +131,96 @@ const tick = () => {
 };
 tick(); setInterval(tick, 1000);
 let timer = null;
-const show = (html, ok) => {
-  const m = $('#msg'); m.className = 'msg ' + (ok ? 'ok' : 'err'); m.innerHTML = html; m.hidden = false;
-  clearTimeout(timer); timer = setTimeout(() => { m.hidden = true; }, ok ? 9000 : 7000);
+// The message sticks to the bottom of the screen, so the answer to a tap is in view on a small phone without scrolling.
+// keep: stays until it is tapped or replaced (a tap that was refused or not saved must not fade away unread).
+const show = (html, ok, keep) => {
+  const m = $('#msg'); m.className = 'msg ' + (ok === 'wait' ? 'wait' : ok ? 'ok' : 'err'); m.innerHTML = html + (keep && !ok ? '<small>Tap this message to close it.</small>' : ''); m.hidden = false;
+  clearTimeout(timer); if (!keep) timer = setTimeout(() => { m.hidden = true; }, ok ? 9000 : 7000);
+};
+const hideMsg = () => { clearTimeout(timer); $('#msg').hidden = true; };
+$('#msg').addEventListener('click', () => { if (!busy) hideMsg(); });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const nowTime = () => new Date().toLocaleTimeString('en-PH', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Manila' });
+// The calendar day in Manila (YYYY-MM-DD), whatever time zone the phone is set to.
+const manilaDay = (d = new Date()) => {
+  const p = {}; for (const x of new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(d)) p[x.type] = x.value;
+  return `${p.year}-${p.month}-${p.day}`;
 };
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-let staff = [];
+let staff = [], listed = '', loadedAt = 0, loadTries = 0, loadTimer = null;
+function fillStaff(r) {
+  const key = JSON.stringify(r); if (key === listed) return;
+  listed = key; staff = r.staff;
+  const name = $('#name').value, branch = $('#branch').value;
+  $('#name').innerHTML = '<option value="">Choose your name</option>' + staff.map(s => `<option>${esc(s.name)}</option>`).join('');
+  if (staff.some(s => s.name === name)) $('#name').value = name;
+  $('#branch').innerHTML = r.branches.map(b => `<option>${esc(b)}</option>`).join('');
+  const b = store.get('ph-clock-branch') || branch; if (b && r.branches.includes(b)) $('#branch').value = b;
+}
+// The names are kept on the phone (names and branches only), so the clock is ready at once and still opens when the
+// list can't be fetched. If there is nothing saved yet, it keeps trying on its own and offers a Try again button.
 async function load() {
   if (!DATA.url) { $('#name').innerHTML = '<option value="">Not set up yet</option>'; return; }
+  clearTimeout(loadTimer);
+  if (!listed) { try { const c = JSON.parse(store.get('ph-clock-staff')); if (c && Array.isArray(c.staff) && Array.isArray(c.branches)) fillStaff(c); } catch (e) {} }
   try {
     const r = await (await fetch(DATA.url + '?staff=1')).json();
-    staff = r.staff || [];
-    $('#name').innerHTML = '<option value="">Choose your name</option>' + staff.map(s => `<option>${esc(s.name)}</option>`).join('');
-    $('#branch').innerHTML = (r.branches || []).map(b => `<option>${esc(b)}</option>`).join('');
-    const b = store.get('ph-clock-branch'); if (b) $('#branch').value = b;
+    if (!Array.isArray(r.staff)) throw new Error('no staff list');
+    const fresh = { staff: r.staff.map(s => ({ name: s.name, branch: s.branch })), branches: Array.isArray(r.branches) ? r.branches : [] };
+    fillStaff(fresh); store.set('ph-clock-staff', JSON.stringify(fresh));
+    loadedAt = Date.now(); loadTries = 0; $('#retry').hidden = true;
   } catch (e) {
-    $('#name').innerHTML = '<option value="">No connection. Pull down to retry.</option>';
+    if (!listed) { $('#name').innerHTML = '<option value="">No connection</option>'; $('#retry').hidden = false; }
+    loadTimer = setTimeout(load, Math.min(30000, 3000 * ++loadTries));
   }
 }
+$('#retry').addEventListener('click', () => { $('#name').innerHTML = '<option value="">Loading…</option>'; $('#retry').hidden = true; load(); });
+addEventListener('online', load);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { drawOpen(); if (Date.now() - loadedAt > 600000) load(); } });
+// This phone remembers who timed in on it and has not timed out yet (name and time only, never a PIN). The same day
+// it is a reminder to time out; on a later day it says which day has no Time Out, so the manager can be told.
+const openGet = () => { try { const a = JSON.parse(store.get('ph-clock-open')); return Array.isArray(a) ? a.filter(o => o && o.n && o.d) : []; } catch (e) { return []; } };
+const liveDays = () => [manilaDay(), manilaDay(new Date(Date.now() - 5 * 36e5))];   // a shift that runs past midnight is still "today" until 5 AM
+const dayLabel = d => {   // "Sat 12 Dec", the way the sheet writes it
+  const p = {}; for (const x of new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Manila', weekday: 'short', day: 'numeric', month: 'short' }).formatToParts(new Date(d + 'T12:00:00+08:00'))) p[x.type] = x.value;
+  return `${p.weekday} ${p.day} ${p.month}`;
+};
+function drawOpen() {
+  const all = openGet(), cut = manilaDay(new Date(Date.now() - 20 * 864e5)), list = all.filter(o => o.d >= cut), live = liveDays();
+  if (list.length !== all.length) store.set('ph-clock-open', JSON.stringify(list));
+  $('#open').innerHTML = list.map((o, i) => live.includes(o.d)
+    ? `<div class="oc"><p><b>${esc(o.n)}</b> is timed in since ${esc(o.t)}. Time out before you leave.</p><button type="button" data-i="${i}" data-do="out">Time out</button></div>`
+    : `<div class="oc miss"><p>No Time Out saved for <b>${esc(o.n)}</b> on ${esc(dayLabel(o.d))} (in ${esc(o.t)}). Tell a manager what time you left so it can be added.</p><button type="button" data-i="${i}" data-do="ok">OK</button></div>`).join('');
+  $('#open').hidden = !list.length;
+}
+function remember(name, action, time) {
+  let a = openGet(); const today = manilaDay(), live = liveDays();
+  if (action === 'Time In') { a = a.filter(o => !(o.n === name && o.d === today)); a.push({ n: name, d: today, t: time || nowTime() }); }
+  else if (action === 'Time Out') {
+    let k = -1; a.forEach((o, i) => { if (o.n === name && live.includes(o.d) && (k < 0 || o.d >= a[k].d)) k = i; });
+    if (k < 0) return; a.splice(k, 1);
+  } else return;
+  store.set('ph-clock-open', JSON.stringify(a)); drawOpen();
+}
+$('#open').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-i]'); if (!b) return;
+  const a = openGet(), o = a[+b.dataset.i]; if (!o) return drawOpen();
+  if (b.dataset.do === 'ok') { a.splice(+b.dataset.i, 1); store.set('ph-clock-open', JSON.stringify(a)); return drawOpen(); }
+  if (!staff.some(s => s.name === o.n)) return show('Choose your name, type your PIN, then tap Time Out.');
+  $('#name').value = o.n; $('#pin').value = ''; armed = o.n;
+  show(`Type ${esc(o.n.split(' ')[0])}'s PIN to time out.`, 'wait');
+  $('#pin').focus();
+});
+// Time out from the reminder: once the 4th PIN digit is typed, the Time Out is sent, with no need to find the button.
+// Choosing another name, or tapping any button, cancels it.
+let armed = null;
+$('#pin').addEventListener('input', () => {
+  if (!armed || armed !== $('#name').value) { armed = null; return; }
+  if (/^\d{4}$/.test($('#pin').value.trim())) document.querySelector('.btns button[data-a="Time Out"]').click();
+});
+drawOpen(); setInterval(drawOpen, 300000);
 $('#name').addEventListener('change', () => {
+  armed = null;
   const s = staff.find(x => x.name === $('#name').value);
   if (s && s.branch && !store.get('ph-clock-branch')) $('#branch').value = s.branch;
   $('#pin').focus();
@@ -191,27 +275,47 @@ async function loadHist(back) {
     if (r.ok && r.history) showHist(r.history, me.name); else show(esc(r.error || 'Could not load your hours.'));
   } catch (e) { show("Couldn't load your hours. Check the internet."); }
 }
+// One request to the time clock. It gives up after 40 s, so a stalled connection can't leave the buttons frozen.
+async function post(body) {
+  const c = new AbortController(), t = setTimeout(() => c.abort(), 40000);
+  try {
+    const res = await fetch(DATA.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), signal: c.signal });
+    return await res.json();
+  } finally { clearTimeout(t); }
+}
+// A tap that gets no answer is sent again after 2 s and then 5 s. The server refuses taps that are out of order,
+// so a tap that did arrive the first time can't be saved twice.
+const RETRY = [2000, 5000];
 let busy = false;
 document.querySelectorAll('.btns button').forEach(btn => btn.addEventListener('click', async () => {
   if (busy) return;
+  armed = null;
   closeHist();
-  const name = $('#name').value, pin = $('#pin').value.trim();
+  const name = $('#name').value, pin = $('#pin').value.trim(), action = btn.dataset.a, view = action === 'View';
   if (!name) return show('Choose your name first.');
   if (!/^\d{4}$/.test(pin)) return show('Type your 4-digit PIN.'), $('#pin').focus();
+  $('#pin').blur();   // closes the keyboard, which would cover the answer
   busy = true; document.querySelectorAll('.btns button').forEach(b => b.disabled = true);
-  try {
-    const res = await fetch(DATA.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ clock: 1, name, pin, action: btn.dataset.a, branch: $('#branch').value }) });
-    const r = await res.json();
-    if (r.ok) {
-      if (!r.view) show(`<b>${esc(r.message)}</b>${esc(r.action)} · ${esc(r.date)}<span class="t">${esc(r.time)}</span>${r.note ? esc(r.note) : ''}`, true);
-      if (r.history) { me = { name, pin }; showHist(r.history, name); }
-      if (Array.isArray(r.pending)) { me = { name, pin }; showOT(r.pending); }
-      $('#pin').value = ''; $('#name').value = '';
-    } else show(esc(r.error || 'Something went wrong. Try again.'));
-  } catch (e) {
-    show("Couldn't reach the time clock. Check the internet and try again, or tell a manager.");
+  const body = { clock: 1, name, pin, action, branch: $('#branch').value };
+  let r = null, tries = 0;
+  show(view ? 'Loading your hours…' : `Saving your ${esc(action)}… keep this open.`, 'wait', true);
+  for (;;) {
+    try { r = await post(body); break; } catch (e) {
+      if (tries >= RETRY.length) break;
+      show(view ? 'Still loading your hours…' : `No answer yet. Sending your ${esc(action)} again… keep this open.`, 'wait', true);
+      await sleep(RETRY[tries++]);
+    }
   }
+  if (r && r.ok) {
+    if (!r.view) show(`<b>${esc(r.message)}</b>${esc(r.action)} · ${esc(r.date)}<span class="t">${esc(r.time)}</span>${r.note ? esc(r.note) : ''}`, true); else hideMsg();
+    if (r.history) { me = { name, pin }; showHist(r.history, name); }
+    if (Array.isArray(r.pending)) { me = { name, pin }; showOT(r.pending); }
+    if (!r.view) remember(name, action, r.time);
+    $('#pin').value = ''; $('#name').value = '';
+  } else if (r) {
+    show((view ? '' : `<b>${esc(action)} not saved</b>`) + esc(r.error || 'Something went wrong. Try again.') + (tries && !view ? ' If that looks wrong, tap My hours to see what was saved.' : ''), false, !view);
+  } else if (view) show("Couldn't load your hours. Check the internet and try again.");
+  else show(`<b>${esc(action)} NOT SAVED</b>The time clock can't be reached. Check the internet and tap ${esc(action)} again, or tell a manager now: it is ${esc(nowTime())}.`, false, true);
   busy = false; document.querySelectorAll('.btns button').forEach(b => b.disabled = false);
 }));
 load();
