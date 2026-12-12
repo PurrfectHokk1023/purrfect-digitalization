@@ -142,7 +142,7 @@ td.wrap{text-align:left;white-space:normal}
       <img src="img/logo.webp" alt="Purrfect Hokkaido logo">
       <div>
         <h1>Purrfect <span style="color:var(--teal)">Hokkaid</span><span style="color:var(--green)">o</span> Sales Report</h1>
-        <p>Live from the branch inventory sheet, Loyverse and PH Point of Sale.</p>
+        <p>Live from the branch inventory sheet and PH Point of Sale.</p>
         <span class="live" id="live"><i></i><span id="liveTxt">Loading…</span></span>
       </div>
     </div>
@@ -219,8 +219,9 @@ td.wrap{text-align:left;white-space:normal}
     </section>
     <section class="card wide" id="products">
       <h2>Products sold</h2>
-      <p class="note">From Loyverse and Purrfect POS receipts at the Dasma counter for the period picked above; refunds and voids taken off. Most sold first; the top three are outlined in orange.</p>
+      <p class="note">From Purrfect POS receipts at the Dasma counter for the period picked above (days before 7 Nov come from the saved history); refunds and voids taken off. Most sold first; the top three are outlined in orange.</p>
       <p class="since" id="psum">—</p>
+      <p class="note" id="pgap" hidden style="color:var(--warn)"></p>
       <div class="prod" id="prod"></div>
     </section>
     <section class="card wide" id="voids">
@@ -317,7 +318,7 @@ function draw() {
     e.append(s, ' vs previous');
   };
   $('#tGross').textContent = peso(sel.gross);
-  const srcLines = [['Café', 'cafe'], ...(sel.src.pos ? [['Loyverse', 'lv', 1], ['Purrfect POS', 'pos', 1]] : []), ['Mobile Bar', 'bar'], ['Café Rental', 'rent']];
+  const srcLines = [['Café', 'cafe'], ...(sel.src.pos ? [['Purrfect POS', 'pos', 1], ...(r2(sel.src.lv) > 0 ? [['Branch sheet', 'lv', 1]] : [])] : []), ['Mobile Bar', 'bar'], ['Café Rental', 'rent']];
   $('#gSrc').replaceChildren(...srcLines.map(([t, k, sub]) => el('div', {className: sub ? 'sub' : ''}, [el('span', {textContent: t}), el('span', {textContent: peso(r2(sel.src[k]))})]))); chg('#cGross', sel.gross, sel.prev && sel.prev.gross, true);
   $('#tExp').textContent = peso(sel.expenses); chg('#cExp', sel.expenses, sel.prev && sel.prev.expenses, false);
   $('#tNet').textContent = peso(sel.net); chg('#cNet', sel.net, sel.prev && sel.prev.net, true);
@@ -408,7 +409,14 @@ function drawProducts(sel) {
   const rows = [...m.values()].filter(r => r.sold > 0).sort((x, y) => y.sold - x.sold || y.sales - x.sales);
   const tot = rows.reduce((t, r) => ({sold: t.sold + r.sold, sales: t.sales + r.sales}), {sold: 0, sales: 0});
   $('#psum').replaceChildren(el('b', {textContent: String(r2(tot.sold))}), ' items sold across ', el('b', {textContent: String(rows.length)}), ' products, worth ', el('b', {textContent: peso(tot.sales)}), '.');
-  if (!rows.length) { box.append(el('p', {className: 'empty', textContent: 'No product sales recorded in Loyverse or the Purrfect POS for this period.'})); return; }
+  // Days the POS rang sales on but the server sent no item rows for (it could not build them): say so instead of
+  // showing a short list as if it were complete. The sales totals above do not depend on the item rows.
+  const have = new Set(state.data.products.map(r => r.date));
+  const gap = (state.data.possales || []).filter(p => p.receipts && p.date >= a && p.date <= b && !have.has(p.date)).map(p => p.date).sort();
+  $('#pgap').hidden = !gap.length;
+  $('#pgap').textContent = gap.length ? 'The item list is missing for ' + (gap.length === 1 ? label('day', gap[0], true) : gap.length + ' days (' + label('day', gap[0], true) + ' – ' + label('day', gap[gap.length - 1], true) + ')')
+    + ': the server did not send those receipts’ items. The sales totals above are complete.' : '';
+  if (!rows.length) { if (!gap.length) box.append(el('p', {className: 'empty', textContent: 'No product sales recorded for this period.'})); return; }
   rows.forEach((r, i) => {
     const t = tidy(r.item), src = state.data.images[r.item];
     const pic = src ? el('img', {src, alt: '', loading: 'lazy'}) : el('div', {className: 'ph', textContent: t.name.replace(/[^A-Za-z ]/g, '').split(' ').filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase()});
@@ -643,24 +651,35 @@ $('#invQ').oninput = drawInv;
 // day's POS net sales (after refunds and voids) are added on top. lv / pos keep the two parts for the Café breakdown.
 // From 8 Nov the server sends d.cafe: Loyverse and POS net per day from 7 Nov, straight from the two registers, with a sale
 // rung in both counted once (the register still asks cashiers to ring Loyverse too). The sheet's Gross Sales for those
-// days is now Loyverse + POS as well (DailySync), so it is replaced here, not added to. Older servers: the path below.
+// days is now Loyverse + POS as well (DailySync), so it is replaced here, not added to.
+// Café sales without Loyverse (12 Dec: "remove loyverse keep it local"). Loyverse only hands out the last 31 days of
+// receipts, so from 8 Dec every read "from 7 Nov" failed with a 402: d.cafe came back null and the hourly sync stopped
+// writing the sheet's Gross Sales (last write 7 Dec 21:36). The café's own register has every sale since 7 Nov 16:23
+// (that day's sheet figure, 2,175, is exactly its POS net), so the page now stands on the sheet plus the POS:
+//   - d.cafe, on the days the server still sends it, is used as before;
+//   - then every day the POS has receipts for is lifted to at least its POS net sales (d.possales: after discounts,
+//     refunds and voids). A day the sync wrote keeps its sheet figure (Loyverse + POS, never less than the POS part);
+//     a day it missed gets the POS figure; a day not in the sheet yet is added.
+// row.pos = the part rung on the Purrfect POS; row.lv = the rest, which only the sheet holds (the Loyverse history).
 function usePosSales(d) {
+  const dasma = date => d.daily.find(r => r.branch === 'Dasma' && r.date === date && !r.gcash);
   for (const r of d.daily) if (r.branch === 'Dasma' && !r.gcash) { r.lv = r.gross; r.pos = 0; }
-  if ('cafe' in d) {   // null = the server couldn't read them: keep the sheet, which DailySync already sets to Loyverse + POS
-    for (const c of d.cafe || []) {
-      const row = d.daily.find(r => r.branch === 'Dasma' && r.date === c.date && !r.gcash), g = r2(c.lv + c.pos);
-      if (row) { row.lv = c.lv; row.pos = c.pos; row.gross = g; row.net = r2(g - row.expenses); }
-      else if (g) d.daily.push({date: c.date, branch: 'Dasma', gross: g, expenses: 0, net: g, lv: c.lv, pos: c.pos});
-    }
-    return;
+  for (const c of d.cafe || []) {
+    const row = dasma(c.date), g = r2(c.lv + c.pos);
+    if (row) { row.lv = c.lv; row.pos = c.pos; row.gross = g; row.net = r2(g - row.expenses); }
+    else if (g) d.daily.push({date: c.date, branch: 'Dasma', gross: g, expenses: 0, net: g, lv: c.lv, pos: c.pos});
   }
   for (const p of d.possales || []) {
-    if (!p.receipts) continue;
-    const row = d.daily.find(r => r.branch === 'Dasma' && r.date === p.date && !r.gcash);
-    if (row) { row.pos = p.net; row.gross = r2(row.gross + p.net); row.net = r2(row.gross - row.expenses); }
-    else d.daily.push({date: p.date, branch: 'Dasma', gross: p.net, expenses: 0, net: p.net, lv: 0, pos: p.net});
+    if (!p.receipts || !(p.net > 0)) continue;
+    const row = dasma(p.date);
+    if (!row) { d.daily.push({date: p.date, branch: 'Dasma', gross: p.net, expenses: 0, net: p.net, lv: 0, pos: p.net}); continue; }
+    if (p.net > row.gross) { row.gross = p.net; row.net = r2(row.gross - row.expenses); }
+    row.pos = p.net; row.lv = r2(row.gross - p.net);
   }
 }
+// A Loyverse error is no longer a problem to show once the POS figures are in: nothing on the page waits on Loyverse.
+// If the server sent no POS figures at all, the warning stays, because then the sheet's numbers are all there is.
+const shownWarnings = d => { const pos = (d.possales || []).some(p => p.receipts); return (d.warnings || []).filter(w => !(pos && /loyverse/i.test(w))); };
 const GCASH_FEE = 0.01, PAID = ['Verified', 'Confirmed'];
 function addGcashSales(d) {
   const pays = (d.bar || []).map(v => ({...v, src: 'bar'})).concat((d.rent || []).map(v => ({...v, src: 'rent'}))).filter(v => PAID.includes(v.status) && v.due > 0 && v.date);
@@ -681,7 +700,7 @@ async function load(fresh) {
     if (r.relogin) { session = null; localStorage.removeItem('pos-session'); showLogin(r.error); return; }
     if (!r.ok) throw new Error(r.error || 'no data');
     usePosSales(r); addGcashSales(r); state.data = r; state.at = new Date(r.at);
-    $('#warn').hidden = !(r.warnings && r.warnings.length); $('#warn').textContent = (r.warnings || []).join(' · ');
+    const warns = shownWarnings(r); $('#warn').hidden = !warns.length; $('#warn').textContent = warns.join(' · ');
     $('#live').classList.remove('stale');
     draw();
     loadInv();
